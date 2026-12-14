@@ -249,3 +249,113 @@ def test_a_list_saved_under_an_older_rule_is_redone(isolated):
     (isolated / "state/kalshi_series.json").write_text(json.dumps(old))
     series = collect.kalshi_series(TS, fake_kalshi)
     assert "KXLIGAPROMATCH" not in series and "KXATPMATCH" in series
+
+
+# ---- PropLine ---------------------------------------------------------------------------
+
+
+def pl_market(key, outcomes, line_type="main", period=None, suspended=None):
+    return {"key": key, "line_type": line_type, "period": period, "suspended_at": suspended,
+            "last_update": "2026-11-15T14:00:00Z", "outcomes": outcomes}  # fmt: skip
+
+
+def pl_event(tour="Challenger", start="2026-11-15T18:00:00Z", live=False, home="Jan Novak",
+             away="Li Wei", tournament="ATP Challenger Lima Men Singles", books=None):  # fmt: skip
+    books = books or [{
+        "key": "draftkings", "last_update": "2026-11-15T14:00:00Z",
+        "markets": [
+            pl_market("h2h", [{"name": "J. Novak", "price": -150, "point": None, "side": "home"},
+                              {"name": "W. Li", "price": 120, "point": None, "side": "away"}]),
+            pl_market("totals", [{"name": "Over", "price": -110, "point": 21.5, "side": None},
+                                 {"name": "Under", "price": -110, "point": 21.5, "side": None}]),
+            pl_market("spreads", [{"name": "J. Novak", "price": -105, "point": -2.5, "side": "home"},
+                                  {"name": "W. Li", "price": -115, "point": 2.5, "side": "away"}],
+                      line_type="alternate"),
+            pl_market("h2h", [{"name": "J. Novak", "price": -140, "point": None, "side": "home"}],
+                      period="s1"),
+        ],
+    }]  # fmt: skip
+    return {"id": "77", "tour": tour, "tournament": tournament, "home_team": home,
+            "away_team": away, "commence_time": start, "live": live, "is_outright": False,
+            "bookmakers": books}  # fmt: skip
+
+
+def test_propline_keeps_upcoming_singles_full_match_prices_at_the_kept_books():
+    other_book = [{"key": "stoiximan", "markets": [pl_market("totals", [
+        {"name": "Over", "price": -110, "point": 21.5, "side": None}])]}]  # fmt: skip
+    body = [
+        pl_event(),
+        pl_event(tour="ITF"),  # a level the results don't cover
+        pl_event(live=True),
+        pl_event(start="2026-11-15T13:00:00Z"),  # already started
+        pl_event(home="A Smith / B Jones"),  # doubles
+        pl_event(tournament="ATP Challenger Lima Men Doubles"),
+        pl_event(books=other_book),  # not a book a pick could be placed at
+    ]
+    rows = collect.propline_rows(body, TS)
+    assert len(rows) == 6  # moneyline, total and spread, two sides each; the set market is out
+    assert {r["market"] for r in rows} == {"moneyline", "spread", "total"}
+    # a side is named as the match names its players, whatever the book calls them
+    ml = [r for r in rows if r["market"] == "moneyline"]
+    assert [(r["participant"], r["price"], r["line"]) for r in ml] == [
+        ("Jan Novak", -150, ""), ("Li Wei", 120, "")]  # fmt: skip
+    spread = [r for r in rows if r["market"] == "spread"]
+    assert [(r["participant"], r["line"], r["line_type"]) for r in spread] == [
+        ("Jan Novak", -2.5, "alternate"), ("Li Wei", 2.5, "alternate")]  # fmt: skip
+    assert {r["participant"] for r in rows if r["market"] == "total"} == {"Over", "Under"}
+    assert rows[0]["book"] == "draftkings" and rows[0]["start"] == "2026-11-15T18:00:00Z"
+
+
+def test_propline_takes_one_request_a_half_hour_and_leaves_the_nba_models_share(
+    isolated, monkeypatch
+):
+    calls = []
+
+    def fake(left):
+        def get(url, headers=None, timeout=30):
+            calls.append((url, headers))
+            return [pl_event()], {"x-daily-remaining": str(left)}
+
+        return get
+
+    assert collect.collect_propline(TS, fake(900)) == (0, [])  # no key: no request
+    assert calls == []
+    monkeypatch.setenv("PROPLINE_API_KEY", "k-123")
+    n, problems = collect.collect_propline(TS, fake(900))
+    assert n == 6 and problems == []
+    url, headers = calls[0]
+    assert "/sports/tennis/odds?" in url and "k-123" not in url  # the key goes in a header
+    assert headers == {"X-API-Key": "k-123"}
+    assert (isolated / "data" / "propline" / "2026" / "11" / "15" / "140700.csv.gz").exists()
+    assert collect.load_state("propline")["remaining"] == 900
+    # ten minutes later: too soon
+    assert collect.collect_propline(TS + collect.timedelta(minutes=10), fake(900)) == (0, [])
+    assert len(calls) == 1
+    # half an hour later it asks again, and learns the NBA model has used most of the day's
+    later = TS + collect.timedelta(minutes=30)
+    collect.collect_propline(later, fake(350))
+    assert len(calls) == 2
+    # so it stops for the rest of that UTC day
+    assert collect.collect_propline(later + collect.timedelta(hours=2), fake(350)) == (0, [])
+    assert len(calls) == 2
+    # and starts again the next day, when the count is new
+    collect.collect_propline(later + collect.timedelta(hours=12), fake(990))
+    assert len(calls) == 3
+
+
+def test_a_failed_propline_request_is_a_problem_not_a_crash(isolated, monkeypatch):
+    monkeypatch.setenv("PROPLINE_API_KEY", "k-123")
+
+    def boom(url, headers=None, timeout=30):
+        raise RuntimeError("GET https://api.prop-line.com/v1/sports/tennis/odds failed: timeout")
+
+    n, problems = collect.collect_propline(TS, boom)
+    assert n == 0 and len(problems) == 1 and "k-123" not in problems[0]
+    assert collect.collect_propline(TS + collect.timedelta(minutes=5), boom) == (0, [])  # waits
+
+
+def test_propline_snapshots_are_kept_out_of_the_public_repository():
+    from pathlib import Path
+
+    ignore = (Path(collect.__file__).resolve().parent / ".gitignore").read_text()
+    assert "data/propline/" in ignore.split()

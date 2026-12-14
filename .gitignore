@@ -1,3 +1,5 @@
 __pycache__/
 *.pyc
 .pytest_cache/
+# PropLine's terms bar redistributing its odds: these snapshots stay on this machine
+data/propline/

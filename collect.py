@@ -15,6 +15,14 @@ minutes delayed. The free plan allows 20,000 data points a day and 200,000 a mon
 points per match per snapshot, so a budget decides when to take one: today's share of what's
 left this month, spaced out over the day. Each response's X-Datapoints header is the bill.
 
+PropLine (free key in PROPLINE_API_KEY, the same key the NBA model uses): pre-match
+moneyline, game spread and total games, main and alternate lines, for every level in one
+request, kept here for ATP, WTA, WTA 125 and Challenger singles at the books in
+PROPLINE_BOOKS. The key's 1,000 requests a day are shared with the NBA model, so this takes
+at most one request every 30 minutes and none once fewer than PROPLINE_MIN_LEFT are left
+that day. PropLine's terms bar redistributing its odds: data/propline/ is in .gitignore and
+must stay out of this public repository.
+
 Files: data/<source>/YYYY/MM/DD/HHMMSS.csv.gz, one per snapshot, never rewritten.
 State (budget, series list): state/*.json. Standard library only.
 """
@@ -76,6 +84,22 @@ RUNDOWN_COLS = [
 ]  # fmt: skip
 DAY_CAP, MONTH_CAP = 18_000, 190_000  # below the free plan's 20,000 and 200,000, for safety
 MIN_GAP = timedelta(hours=2)  # sportsbook snapshots at most this often
+
+
+PROPLINE = "https://api.prop-line.com/v1"
+PROPLINE_TOURS = {"ATP", "WTA", "WTA 125", "Challenger"}
+# The books a pick could be placed at, plus Pinnacle as the sharp price to check them against
+PROPLINE_BOOKS = ("draftkings", "fanduel", "betmgm", "fanatics", "betrivers", "hardrock",
+                  "pinnacle", "kalshi", "novig", "prophetx")  # fmt: skip
+PROPLINE_MARKETS = {"h2h": "moneyline", "spreads": "spread", "totals": "total"}
+PROPLINE_COLS = [
+    "snapshot_ts", "tour", "tournament", "event_id", "start", "player_1", "player_2", "market",
+    "participant", "line", "line_type", "book", "price", "updated_at",
+]  # fmt: skip
+PROPLINE_GAP = timedelta(minutes=29)  # at most one request every half hour
+# The NBA model's in-game recorder stops at 300 requests left; this stops first, so tennis
+# can never take a request the NBA model's pricing or closing lines were counting on.
+PROPLINE_MIN_LEFT = 400
 
 
 def now_utc() -> datetime:
@@ -307,6 +331,108 @@ def collect_rundown(ts: datetime, get=None) -> tuple[int, list[str]]:
     return len(rows), problems
 
 
+# ---- PropLine -----------------------------------------------------------------------------
+
+
+def propline_allows(ts: datetime, state: dict) -> tuple[bool, str]:
+    """One request every half hour, and none while the shared daily allowance is low. The
+    count left is the one PropLine reported on this collector's last request that UTC day."""
+    last = state.get("last_request")
+    if last and ts - datetime.fromisoformat(last) < PROPLINE_GAP:
+        return False, f"last request {last}, under {PROPLINE_GAP} ago"
+    left = state.get("remaining")
+    if state.get("day") == ts.date().isoformat() and left is not None and left < PROPLINE_MIN_LEFT:
+        return (
+            False,
+            f"{left} requests left today, under the {PROPLINE_MIN_LEFT} kept for the NBA model",
+        )
+    return True, ""
+
+
+def propline_rows(body: list, ts: datetime) -> list[dict]:
+    """Full-match prices of upcoming singles matches at the kept books. A side is named as
+    the match names its players (books spell them differently), or Over / Under."""
+    rows = []
+    for ev in body or []:
+        home, away = str(ev.get("home_team") or ""), str(ev.get("away_team") or "")
+        tournament = str(ev.get("tournament") or "")
+        if ev.get("tour") not in PROPLINE_TOURS or ev.get("live") or ev.get("is_outright"):
+            continue
+        if "/" in home or "/" in away or "doubles" in tournament.lower():
+            continue
+        start = str(ev.get("commence_time") or "")
+        try:
+            if datetime.fromisoformat(start) <= ts:
+                continue  # already started
+        except ValueError:
+            continue
+        for book in ev.get("bookmakers") or []:
+            if book.get("key") not in PROPLINE_BOOKS:
+                continue
+            for mk in book.get("markets") or []:
+                market = PROPLINE_MARKETS.get(mk.get("key"))
+                if market is None or mk.get("period") or mk.get("suspended_at"):
+                    continue  # full match only, and not a market the book has pulled
+                for o in mk.get("outcomes") or []:
+                    side = {"home": home, "away": away}.get(o.get("side")) or str(
+                        o.get("name") or ""
+                    )
+                    if o.get("price") is None or (market != "moneyline" and o.get("point") is None):
+                        continue
+                    rows.append({
+                        "snapshot_ts": ts.isoformat(),
+                        "tour": ev["tour"],
+                        "tournament": tournament,
+                        "event_id": ev.get("id", ""),
+                        "start": start,
+                        "player_1": home,
+                        "player_2": away,
+                        "market": market,
+                        "participant": side,
+                        "line": "" if o.get("point") is None else o["point"],
+                        "line_type": mk.get("line_type") or "main",
+                        "book": book["key"],
+                        "price": o["price"],
+                        "updated_at": mk.get("last_update") or book.get("last_update") or "",
+                    })  # fmt: skip
+    return rows
+
+
+def collect_propline(ts: datetime, get=None) -> tuple[int, list[str]]:
+    get = get or http_json
+    key = os.environ.get("PROPLINE_API_KEY", "").strip()
+    if not key:
+        print("PropLine: skipped (no PROPLINE_API_KEY)")
+        return 0, []
+    state = load_state("propline")
+    ok, why = propline_allows(ts, state)
+    if not ok:
+        print(f"PropLine: skipped this run ({why})")
+        return 0, []
+    q = {"markets": ",".join(PROPLINE_MARKETS), "bookmakers": ",".join(PROPLINE_BOOKS)}
+    state["last_request"] = ts.isoformat()
+    try:
+        body, headers = get(
+            f"{PROPLINE}/sports/tennis/odds?{urllib.parse.urlencode(q)}", {"X-API-Key": key},
+            timeout=60,
+        )  # fmt: skip
+    except RuntimeError as e:
+        save_state("propline", state)  # a failed request still waits out the half hour
+        return 0, [f"PropLine: {e}"]
+    try:
+        state["remaining"], state["day"] = int(headers["x-daily-remaining"]), ts.date().isoformat()
+    except (KeyError, ValueError, TypeError):
+        state.pop("remaining", None)  # no count in the reply: don't act on an old one
+    save_state("propline", state)
+    rows = propline_rows(body if isinstance(body, list) else [], ts)
+    path = write_snapshot("propline", PROPLINE_COLS, rows, ts)
+    left = state.get("remaining")
+    print(f"PropLine: {len(rows)} prices across {len({r['event_id'] for r in rows})} matches"
+          + (f" -> {path.relative_to(ROOT)}" if path else "")
+          + (f"; {left} requests left today" if left is not None else ""))  # fmt: skip
+    return len(rows), []
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
     ap.add_argument("--kalshi-only", action="store_true")
@@ -316,6 +442,8 @@ def main(argv: list[str] | None = None) -> int:
     n_k, problems = collect_kalshi(ts)
     if not args.kalshi_only:
         _, more = collect_rundown(ts)
+        problems += more
+        _, more = collect_propline(ts)
         problems += more
     for p in problems:
         print(f"  problem: {p}")
