@@ -264,7 +264,8 @@ def pl_event(tour="Challenger", start="2026-11-15T18:00:00Z", live=False, home="
     books = books or [{
         "key": "draftkings", "last_update": "2026-11-15T14:00:00Z",
         "markets": [
-            pl_market("h2h", [{"name": "J. Novak", "price": -150, "point": None, "side": "home"},
+            pl_market("h2h", [{"name": "J. Novak", "price": -150, "point": None, "side": "home",
+                               "last_change_at": "2026-11-15T09:30:00Z"},
                               {"name": "W. Li", "price": 120, "point": None, "side": "away"}]),
             pl_market("totals", [{"name": "Over", "price": -110, "point": 21.5, "side": None},
                                  {"name": "Under", "price": -110, "point": 21.5, "side": None}]),
@@ -304,6 +305,9 @@ def test_propline_keeps_upcoming_singles_full_match_prices_at_the_kept_books():
         ("Jan Novak", -2.5, "alternate"), ("Li Wei", 2.5, "alternate")]  # fmt: skip
     assert {r["participant"] for r in rows if r["market"] == "total"} == {"Over", "Under"}
     assert rows[0]["book"] == "draftkings" and rows[0]["start"] == "2026-11-15T18:00:00Z"
+    # when the book last changed the price, where the feed says; else the feed's last look
+    assert ml[0]["updated_at"] == "2026-11-15T09:30:00Z"
+    assert ml[1]["updated_at"] == "2026-11-15T14:00:00Z"
 
 
 def test_propline_takes_one_request_a_half_hour_and_leaves_the_nba_models_share(

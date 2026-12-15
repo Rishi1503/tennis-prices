@@ -393,7 +393,12 @@ def propline_rows(body: list, ts: datetime) -> list[dict]:
                         "line_type": mk.get("line_type") or "main",
                         "book": book["key"],
                         "price": o["price"],
-                        "updated_at": mk.get("last_update") or book.get("last_update") or "",
+                        # when the book last changed this price (the market's own time is the feed's
+                            # last look, which is always recent)
+                            "updated_at": o.get("last_change_at")
+                            or mk.get("last_update")
+                            or book.get("last_update")
+                            or "",
                     })  # fmt: skip
     return rows
 
