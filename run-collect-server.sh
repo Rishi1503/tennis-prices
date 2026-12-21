@@ -25,13 +25,24 @@ echo "=== collect ($MODE) $(date '+%Y-%m-%d %H:%M %Z') ==="
 if [ "$MODE" = live ]; then
   cd "$MAIN" || exit 1
   export THERUNDOWN_API_KEY="$(key therundown_key)"
+  STARTED="$(date +%Y-%m-%dT%H:%M:%S%z)"
+  LAST="$HOME/logs/tennis-collect-last.txt"  # this run's output, for the dashboard status
   git pull -q --no-rebase -X theirs --no-edit
-  timeout 600 uv run --no-project --python 3.12 python collect.py
+  timeout 600 uv run --no-project --python 3.12 python collect.py 2>&1 | tee "$LAST"
+  COLLECT_EXIT=${PIPESTATUS[0]}
   git add data state
+  PUSHED=nothing
   if ! git diff --cached --quiet; then
     git -c user.name="price-collector" -c user.email="price-collector@users.noreply.github.com" \
       commit -q -m "snapshot from the server $(date -u +%Y-%m-%dT%H:%MZ)"
-    git pull -q --no-rebase -X theirs --no-edit && git push -q && echo "pushed"
+    if git pull -q --no-rebase -X theirs --no-edit && git push -q; then echo "pushed"; PUSHED=pushed; else PUSHED=failed; fi
+  fi
+  # Status for the Claude Duet dashboard (bot-status repo, status/tennis-collector.json), live
+  # mode only, so the trial never overwrites the Mac's file. It never blocks or fails this job.
+  if [ -f "$HOME/tennis-model/scripts/bot_status.py" ]; then
+    timeout 90 uv run --no-project --python 3.12 python "$HOME/tennis-model/scripts/bot_status.py" collector \
+      --host server --started "$STARTED" --exit "$COLLECT_EXIT" --output "$LAST" --snapshot-push "$PUSHED" \
+      >/dev/null 2>&1 || true
   fi
 else
   cd "$TRIAL" || { echo "no trial clone at $TRIAL"; exit 1; }
