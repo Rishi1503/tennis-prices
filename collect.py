@@ -87,7 +87,10 @@ MIN_GAP = timedelta(hours=2)  # sportsbook snapshots at most this often
 
 
 PROPLINE = "https://api.prop-line.com/v1"
-PROPLINE_TOURS = {"ATP", "WTA", "WTA 125", "Challenger"}
+# December 21, 2026: ITF added (men's and women's, settled from the Valuebetennis files, which
+# carry ITF results). The feed's UTR, Team and Exhibition events are left out: their formats
+# differ and no results file covers them. One request still brings every tour.
+PROPLINE_TOURS = {"ATP", "WTA", "WTA 125", "Challenger", "ITF"}
 # The books a pick could be placed at, plus Pinnacle as the sharp price to check them against
 PROPLINE_BOOKS = ("draftkings", "fanduel", "betmgm", "fanatics", "betrivers", "hardrock",
                   "pinnacle", "kalshi", "novig", "prophetx")  # fmt: skip

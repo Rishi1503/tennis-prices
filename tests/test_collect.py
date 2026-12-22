@@ -286,7 +286,7 @@ def test_propline_keeps_upcoming_singles_full_match_prices_at_the_kept_books():
         {"name": "Over", "price": -110, "point": 21.5, "side": None}])]}]  # fmt: skip
     body = [
         pl_event(),
-        pl_event(tour="ITF"),  # a level the results don't cover
+        pl_event(tour="UTR"),  # a format the results don't cover
         pl_event(live=True),
         pl_event(start="2026-11-15T13:00:00Z"),  # already started
         pl_event(home="A Smith / B Jones"),  # doubles
@@ -295,6 +295,9 @@ def test_propline_keeps_upcoming_singles_full_match_prices_at_the_kept_books():
     ]
     rows = collect.propline_rows(body, TS)
     assert len(rows) == 6  # moneyline, total and spread, two sides each; the set market is out
+    # ITF is kept since Dec 21, 2026; UTR, Team and Exhibition events are not
+    assert len(collect.propline_rows([pl_event(tour="ITF")], TS)) == 6
+    assert collect.propline_rows([pl_event(tour=t) for t in ("Team", "Exhibition", None)], TS) == []
     assert {r["market"] for r in rows} == {"moneyline", "spread", "total"}
     # a side is named as the match names its players, whatever the book calls them
     ml = [r for r in rows if r["market"] == "moneyline"]
